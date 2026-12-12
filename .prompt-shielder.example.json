@@ -1,9 +1,8 @@
 {
   "monitored_files": [
     "CLAUDE.md",
-    ".env",
-    "config.yaml",
-    "system-prompt.md",
-    "agents/worker-instructions.md"
+    "AGENTS.md",
+    ".claude/settings.json",
+    ".mcp.json"
   ]
 }
