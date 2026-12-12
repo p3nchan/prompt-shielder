@@ -1,0 +1,35 @@
+name: test
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Both scripts call bash from PATH; exercise the system bash 3.2 on macOS.
+      - name: Use /bin/bash on macOS
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bash32"
+          ln -s /bin/bash "$RUNNER_TEMP/bash32/bash"
+          echo "$RUNNER_TEMP/bash32" >> "$GITHUB_PATH"
+      - name: Assert bash 3.2 on macOS
+        if: runner.os == 'macOS'
+        run: bash -c 'echo "$BASH_VERSION"; [ "${BASH_VERSINFO[0]}" = 3 ] && [ "${BASH_VERSINFO[1]}" = 2 ]'
+      - name: Tool versions
+        run: |
+          bash --version
+          jq --version
+          python3 --version
+      - name: Tests
+        run: bash tests/run.sh

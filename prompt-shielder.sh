@@ -1,678 +1,413 @@
 #!/usr/bin/env bash
-# =============================================================================
-# prompt-shielder.sh — Integrity monitor for AI agent config files
-#
-# Tracks SHA256 baselines for behavior-defining files such as CLAUDE.md,
-# system prompts, .env, and workflow config. Detects unauthorized changes that
-# could alter agent behavior or signal config tampering.
-#
-# Usage:
-#   prompt-shielder.sh verify
-#   prompt-shielder.sh --init [--config FILE]
-#   prompt-shielder.sh --update <filepath>
-#   prompt-shielder.sh --add <filepath>
-#   prompt-shielder.sh --remove <filepath>
-#   prompt-shielder.sh --list [--config FILE]
-#   prompt-shielder.sh --help
-# =============================================================================
+# prompt-shielder.sh: compare AI agent config files with SHA-256 hashes you approved.
+# It notices that a listed file changed since you last approved it. It cannot tell who
+# changed it, why, or what changed, and it checks only when it runs.
 
 set -euo pipefail
+unset CDPATH
+TEMP_FILE=""
+NEXT_FILE=""
+PLANNED_EXIT=""
 
-RAW_ROOT="${PROMPT_SHIELDER_ROOT:-${INTEGRITY_ROOT:-$(pwd)}}"
-if ! PROMPT_SHIELDER_ROOT="$(cd "${RAW_ROOT}" 2>/dev/null && pwd -P)"; then
-    printf 'ERROR: cannot resolve project root: %s\n' "${RAW_ROOT}" >&2
-    exit 1
-fi
-
-STATE_DIR="${PROMPT_SHIELDER_ROOT}/.prompt-shielder"
-BASELINE_FILE="${STATE_DIR}/baseline.json"
-LOG_DIR="${STATE_DIR}/logs"
-LOG_FILE="${LOG_DIR}/check-$(date +%Y-%m-%d).log"
-DEFAULT_MONITORED_FILES=()
-CONFIG_FILE=""
-
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-GREEN='\033[0;32m'
-CYAN='\033[0;36m'
-RESET='\033[0m'
-BOLD='\033[1m'
-
-JQ_AVAILABLE=false
-PYTHON3_AVAILABLE=false
-HASH_TOOL=""
-
-if command -v jq >/dev/null 2>&1; then
-    JQ_AVAILABLE=true
-fi
-
-if command -v python3 >/dev/null 2>&1; then
-    PYTHON3_AVAILABLE=true
-fi
-
-if command -v shasum >/dev/null 2>&1; then
-    HASH_TOOL="shasum"
-elif command -v sha256sum >/dev/null 2>&1; then
-    HASH_TOOL="sha256sum"
-else
-    printf 'ERROR: missing SHA256 tool (need shasum or sha256sum)\n' >&2
-    exit 1
-fi
-
-log() {
-    local level="$1"
-    shift
-    local message="$*"
-    local timestamp
-    timestamp="$(date '+%Y-%m-%dT%H:%M:%S')"
-    mkdir -p "${LOG_DIR}"
-    printf '%s [PROMPT-SHIELDER] [%s] %s\n' "${timestamp}" "${level}" "${message}" >> "${LOG_FILE}"
-
-    case "${level}" in
-        ALERT) printf "${RED}${BOLD}[ALERT]${RESET} %s\n" "${message}" ;;
-        WARN)  printf "${YELLOW}[WARN]${RESET}  %s\n" "${message}" ;;
-        INFO)  printf "${CYAN}[INFO]${RESET}  %s\n" "${message}" ;;
-        OK)    printf "${GREEN}[OK]${RESET}    %s\n" "${message}" ;;
-    esac
+finish() {
+    PLANNED_EXIT="$1"
+    exit "$1"
 }
-
 die() {
-    printf "${RED}${BOLD}ERROR:${RESET} %s\n" "$*" >&2
-    exit 1
+    printf 'ERROR: %s\n' "$*" >&2
+    finish 3
 }
-
-ensure_json_backend() {
-    if [[ "${JQ_AVAILABLE}" != "true" && "${PYTHON3_AVAILABLE}" != "true" ]]; then
-        die "JSON operations require jq or python3"
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+on_exit() {
+    local status=$?
+    trap - EXIT
+    if [[ -n "$TEMP_FILE" ]]; then rm -f "$TEMP_FILE" || status=3; fi
+    if [[ -n "$NEXT_FILE" ]]; then rm -f "$NEXT_FILE" || status=3; fi
+    if [[ "$status" != 0 && "$status" != "$PLANNED_EXIT" ]]; then
+        printf 'ERROR: could not complete operation (status %s).\n' "$status" >&2
+        status=3
     fi
+    exit "$status"
 }
-
-baseline_exists() {
-    [[ -f "${BASELINE_FILE}" ]]
-}
-
-resolve_cli_path() {
-    local input="$1"
-    if [[ "${input}" = /* ]]; then
-        printf '%s\n' "${input}"
-        return
-    fi
-
-    local dir
-    local base
-    local abs_dir
-    dir="$(dirname "${input}")"
-    base="$(basename "${input}")"
-    abs_dir="$(cd "${dir}" 2>/dev/null && pwd -P)" || die "Cannot resolve path: ${input}"
-    printf '%s/%s\n' "${abs_dir}" "${base}"
-}
-
-resolve_root_relative_path() {
-    local input="$1"
-    if [[ "${input}" = /* ]]; then
-        printf '%s\n' "${input}"
-        return
-    fi
-
-    case "${input}" in
-        ./*) printf '%s/%s\n' "${PROMPT_SHIELDER_ROOT}" "${input#./}" ;;
-        *)   printf '%s/%s\n' "${PROMPT_SHIELDER_ROOT}" "${input}" ;;
-    esac
-}
-
-get_file_size() {
-    local filepath="$1"
-    stat -f%z "${filepath}" 2>/dev/null || stat -c%s "${filepath}" 2>/dev/null || echo "0"
-}
-
-compute_hash() {
-    local filepath="$1"
-    if [[ ! -f "${filepath}" ]]; then
-        echo "FILE_NOT_FOUND"
-        return
-    fi
-
-    if [[ "${HASH_TOOL}" == "shasum" ]]; then
-        shasum -a 256 "${filepath}" | awk '{print $1}'
-    else
-        sha256sum "${filepath}" | awk '{print $1}'
-    fi
-}
-
-config_requested() {
-    [[ -n "${CONFIG_FILE}" ]]
-}
-
-parse_config_files() {
-    if [[ -z "${CONFIG_FILE}" ]]; then
-        return
-    fi
-
-    [[ -f "${CONFIG_FILE}" ]] || die "Config file not found: ${CONFIG_FILE}"
-    ensure_json_backend
-
-    if [[ "${JQ_AVAILABLE}" == "true" ]]; then
-        jq -r '.monitored_files[]? | select(type == "string")' "${CONFIG_FILE}"
-    else
-        python3 - "${CONFIG_FILE}" <<'PYEOF'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    payload = json.load(handle)
-
-for item in payload.get("monitored_files", []):
-    if isinstance(item, str):
-        print(item)
-PYEOF
-    fi
-}
-
-write_empty_baseline() {
-    ensure_json_backend
-    mkdir -p "${STATE_DIR}"
-    local now
-    local tmp
-    now="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    tmp="$(mktemp)"
-
-    if [[ "${JQ_AVAILABLE}" == "true" ]]; then
-        jq -n --arg ts "${now}" '{created: $ts, updated: $ts, files: {}}' > "${tmp}"
-    else
-        python3 - "${now}" <<'PYEOF' > "${tmp}"
-import json
-import sys
-
-ts = sys.argv[1]
-print(json.dumps({"created": ts, "updated": ts, "files": {}}, indent=2))
-PYEOF
-    fi
-
-    mv "${tmp}" "${BASELINE_FILE}"
-}
-
-get_baseline_hash() {
-    local filepath="$1"
-    if ! baseline_exists; then
-        echo ""
-        return
-    fi
-
-    ensure_json_backend
-
-    if [[ "${JQ_AVAILABLE}" == "true" ]]; then
-        jq -r --arg fp "${filepath}" '.files[$fp].hash // ""' "${BASELINE_FILE}" 2>/dev/null || echo ""
-    else
-        python3 - "${BASELINE_FILE}" "${filepath}" <<'PYEOF' 2>/dev/null || echo ""
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    payload = json.load(handle)
-
-print(payload.get("files", {}).get(sys.argv[2], {}).get("hash", ""))
-PYEOF
-    fi
-}
-
-update_baseline_entry() {
-    local filepath="$1"
-    local hash="$2"
-    local size
-    local now
-    local tmp
-
-    ensure_json_backend
-    size="$(get_file_size "${filepath}")"
-    now="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    mkdir -p "${STATE_DIR}"
-    tmp="$(mktemp)"
-
-    if [[ "${JQ_AVAILABLE}" == "true" ]]; then
-        if baseline_exists; then
-            jq \
-                --arg fp "${filepath}" \
-                --arg h "${hash}" \
-                --argjson sz "${size}" \
-                --arg ts "${now}" \
-                '.files[$fp] = {"hash": $h, "size": $sz, "recorded": $ts}
-                 | .updated = $ts
-                 | if .created == null then .created = $ts else . end' \
-                "${BASELINE_FILE}" > "${tmp}"
-        else
-            jq -n \
-                --arg fp "${filepath}" \
-                --arg h "${hash}" \
-                --argjson sz "${size}" \
-                --arg ts "${now}" \
-                '{created: $ts, updated: $ts, files: {($fp): {"hash": $h, "size": $sz, "recorded": $ts}}}' \
-                > "${tmp}"
-        fi
-    else
-        python3 - "${BASELINE_FILE}" "${filepath}" "${hash}" "${size}" "${now}" <<'PYEOF' > "${tmp}"
-import json
-import os
-import sys
-
-baseline_path = sys.argv[1]
-filepath = sys.argv[2]
-sha = sys.argv[3]
-size = int(sys.argv[4])
-timestamp = sys.argv[5]
-
-payload = {}
-if os.path.isfile(baseline_path):
-    with open(baseline_path, "r", encoding="utf-8") as handle:
-        payload = json.load(handle)
-
-payload.setdefault("created", timestamp)
-payload.setdefault("files", {})
-payload["files"][filepath] = {"hash": sha, "size": size, "recorded": timestamp}
-payload["updated"] = timestamp
-
-print(json.dumps(payload, indent=2))
-PYEOF
-    fi
-
-    mv "${tmp}" "${BASELINE_FILE}"
-}
-
-remove_baseline_entry() {
-    local filepath="$1"
-    local now
-    local tmp
-
-    if ! baseline_exists; then
-        log "WARN" "No baseline exists; nothing to remove."
-        return
-    fi
-
-    ensure_json_backend
-    now="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    tmp="$(mktemp)"
-
-    if [[ "${JQ_AVAILABLE}" == "true" ]]; then
-        jq --arg fp "${filepath}" --arg ts "${now}" \
-            'del(.files[$fp]) | .updated = $ts' \
-            "${BASELINE_FILE}" > "${tmp}"
-    else
-        python3 - "${BASELINE_FILE}" "${filepath}" "${now}" <<'PYEOF' > "${tmp}"
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    payload = json.load(handle)
-
-payload.get("files", {}).pop(sys.argv[2], None)
-payload["updated"] = sys.argv[3]
-print(json.dumps(payload, indent=2))
-PYEOF
-    fi
-
-    mv "${tmp}" "${BASELINE_FILE}"
-    log "INFO" "Removed from monitoring: ${filepath}"
-}
-
-list_baseline_files() {
-    if ! baseline_exists; then
-        return
-    fi
-
-    ensure_json_backend
-
-    if [[ "${JQ_AVAILABLE}" == "true" ]]; then
-        jq -r '.files | keys[]' "${BASELINE_FILE}" 2>/dev/null || true
-    else
-        python3 - "${BASELINE_FILE}" <<'PYEOF'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    payload = json.load(handle)
-
-for key in payload.get("files", {}):
-    print(key)
-PYEOF
-    fi
-}
-
-collect_init_files() {
-    local raw
-    if config_requested; then
-        while IFS= read -r raw; do
-            [[ -n "${raw}" ]] || continue
-            resolve_root_relative_path "${raw}"
-        done < <(parse_config_files)
-    elif (( ${#DEFAULT_MONITORED_FILES[@]} > 0 )); then
-        printf '%s\n' "${DEFAULT_MONITORED_FILES[@]}"
-    fi | awk 'NF && !seen[$0]++'
-}
-
-collect_report_files() {
-    local raw
-    if config_requested; then
-        while IFS= read -r raw; do
-            [[ -n "${raw}" ]] || continue
-            resolve_root_relative_path "${raw}"
-        done < <(parse_config_files)
-    else
-        list_baseline_files
-    fi | awk 'NF && !seen[$0]++'
-}
-
-print_recommendations() {
-    printf "\nRecommended actions:\n"
-    printf "  1. Review the diff to understand what changed\n"
-    printf "  2. If intentional: run --update <filepath>\n"
-    printf "  3. If unintentional: treat as a security incident\n"
-    printf "     - Restore from a known-good baseline\n"
-    printf "     - Review recent prompts, inputs, and tool outputs\n"
-    printf "     - Check for config tampering or injected workflow changes\n\n"
-}
-
-cmd_init() {
-    log "INFO" "Initializing SHA256 baseline..."
-    write_empty_baseline
-
-    local count=0
-    local filepath
-    while IFS= read -r filepath; do
-        [[ -n "${filepath}" ]] || continue
-        if [[ ! -f "${filepath}" ]]; then
-            log "WARN" "File not found (skipping baseline): ${filepath}"
-            continue
-        fi
-
-        local hash
-        hash="$(compute_hash "${filepath}")"
-        update_baseline_entry "${filepath}" "${hash}"
-        log "OK" "Baseline recorded: ${filepath} [${hash:0:12}...]"
-        count=$(( count + 1 ))
-    done < <(collect_init_files)
-
-    if (( count == 0 )); then
-        log "WARN" "No files were added. Use --config, --add, or edit the watchlist."
-    fi
-
-    log "INFO" "Baseline initialized for ${count} file(s). Stored at: ${BASELINE_FILE}"
-    printf "\n${GREEN}${BOLD}Baseline initialized: %d file(s).${RESET}\n" "${count}"
-    printf "Baseline stored at: %s\n\n" "${BASELINE_FILE}"
-}
-
-cmd_update() {
-    local filepath
-    local hash
-
-    filepath="$(resolve_cli_path "$1")"
-    [[ -f "${filepath}" ]] || die "File not found: ${filepath}"
-
-    hash="$(compute_hash "${filepath}")"
-    update_baseline_entry "${filepath}" "${hash}"
-    log "OK" "Baseline updated: ${filepath} [${hash:0:12}...]"
-    printf "\n${GREEN}Baseline updated for: %s${RESET}\n\n" "${filepath}"
-}
-
-cmd_add() {
-    local filepath
-    local existing_hash
-    local hash
-
-    filepath="$(resolve_cli_path "$1")"
-    [[ -f "${filepath}" ]] || die "File not found: ${filepath}"
-
-    if ! baseline_exists; then
-        write_empty_baseline
-    fi
-
-    existing_hash="$(get_baseline_hash "${filepath}")"
-    if [[ -n "${existing_hash}" ]]; then
-        log "WARN" "File already tracked: ${filepath}. Use --update to refresh."
-        exit 0
-    fi
-
-    hash="$(compute_hash "${filepath}")"
-    update_baseline_entry "${filepath}" "${hash}"
-    log "OK" "Added to monitoring: ${filepath} [${hash:0:12}...]"
-    printf "\n${GREEN}Added to integrity monitoring: %s${RESET}\n\n" "${filepath}"
-}
-
-cmd_remove() {
-    local filepath
-    filepath="$(resolve_cli_path "$1")"
-    remove_baseline_entry "${filepath}"
-}
-
-cmd_list() {
-    if ! baseline_exists; then
-        printf "No baseline found. Run: %s --init\n" "$0"
-        exit 0
-    fi
-
-    printf "\n${BOLD}Monitored files:${RESET}\n"
-    printf "%-72s  %-14s  %s\n" "File" "Hash (prefix)" "Status"
-    printf "%-72s  %-14s  %s\n" "$(printf '%0.s-' {1..72})" "$(printf '%0.s-' {1..14})" "------"
-
-    local filepath
-    while IFS= read -r filepath; do
-        [[ -n "${filepath}" ]] || continue
-
-        local baseline_hash
-        local current_hash
-        local status
-
-        baseline_hash="$(get_baseline_hash "${filepath}")"
-        current_hash="$(compute_hash "${filepath}")"
-
-        if [[ -z "${baseline_hash}" ]]; then
-            status="${YELLOW}UNTRACKED${RESET}"
-            printf "%-72s  %-14s  %b\n" "${filepath}" "(none)" "${status}"
-            continue
-        fi
-
-        if [[ "${current_hash}" == "FILE_NOT_FOUND" ]]; then
-            status="${YELLOW}MISSING${RESET}"
-        elif [[ "${current_hash}" == "${baseline_hash}" ]]; then
-            status="${GREEN}OK${RESET}"
-        else
-            status="${RED}MODIFIED${RESET}"
-        fi
-
-        printf "%-72s  %-14s  %b\n" "${filepath}" "${baseline_hash:0:12}..." "${status}"
-    done < <(collect_report_files)
-
-    printf "\nBaseline: %s\n" "${BASELINE_FILE}"
-    if config_requested; then
-        printf "Config:   %s\n" "${CONFIG_FILE}"
-    fi
-    printf "\n"
-}
-
-cmd_verify() {
-    if ! baseline_exists; then
-        log "WARN" "No baseline found. Run: $(basename "$0") --init"
-        printf "\n${YELLOW}No baseline found.${RESET} Initialize with:\n"
-        printf "  bash %s --init\n\n" "$0"
-        exit 2
-    fi
-
-    log "INFO" "Starting integrity verification."
-
-    local total=0
-    local ok_count=0
-    local mismatch_count=0
-    local missing_count=0
-    local untracked_count=0
-    local filepath
-    local mismatch_files=()
-    local missing_files=()
-    local untracked_files=()
-
-    while IFS= read -r filepath; do
-        [[ -n "${filepath}" ]] || continue
-        total=$(( total + 1 ))
-
-        local baseline_hash
-        local current_hash
-
-        baseline_hash="$(get_baseline_hash "${filepath}")"
-        current_hash="$(compute_hash "${filepath}")"
-
-        if [[ -z "${baseline_hash}" ]]; then
-            log "ALERT" "UNTRACKED — ${filepath}"
-            untracked_count=$(( untracked_count + 1 ))
-            untracked_files+=("${filepath}")
-            continue
-        fi
-
-        if [[ "${current_hash}" == "FILE_NOT_FOUND" ]]; then
-            log "ALERT" "MISSING — ${filepath} (baseline: ${baseline_hash:0:12}...)"
-            missing_count=$(( missing_count + 1 ))
-            missing_files+=("${filepath}")
-        elif [[ "${current_hash}" == "${baseline_hash}" ]]; then
-            log "OK" "VERIFIED — ${filepath} [${current_hash:0:12}...]"
-            ok_count=$(( ok_count + 1 ))
-        else
-            log "ALERT" "MISMATCH — ${filepath}"
-            log "ALERT" "  Expected: ${baseline_hash}"
-            log "ALERT" "  Current:  ${current_hash}"
-            mismatch_count=$(( mismatch_count + 1 ))
-            mismatch_files+=("${filepath}")
-        fi
-    done < <(collect_report_files)
-
-    if (( total == 0 )); then
-        log "WARN" "No files selected for verification."
-        printf "\n${YELLOW}No files selected for verification.${RESET}\n"
-        printf "Use --config, --add, or initialize a baseline first.\n\n"
-        exit 0
-    fi
-
-    printf "\n%s\n" "================================================================"
-    printf "${BOLD}Integrity Check Summary${RESET}\n"
-    printf "  Date:      %s\n" "$(date '+%Y-%m-%d %H:%M:%S')"
-    printf "  Total:     %d\n" "${total}"
-    printf "  OK:        ${GREEN}%d${RESET}\n" "${ok_count}"
-    printf "  Mismatch:  ${RED}%d${RESET}\n" "${mismatch_count}"
-    printf "  Missing:   ${YELLOW}%d${RESET}\n" "${missing_count}"
-    printf "  Untracked: ${YELLOW}%d${RESET}\n" "${untracked_count}"
-    printf "  Log:       %s\n" "${LOG_FILE}"
-    printf "%s\n" "================================================================"
-
-    if (( mismatch_count > 0 )); then
-        printf "\n${RED}${BOLD}INTEGRITY VIOLATION — %d file(s) modified:${RESET}\n" "${mismatch_count}"
-        for filepath in "${mismatch_files[@]}"; do
-            printf "  - %s\n" "${filepath}"
-        done
-        print_recommendations
-        log "ALERT" "Integrity check failed. ${mismatch_count} mismatch(es), ${missing_count} missing, ${untracked_count} untracked."
-        exit 1
-    fi
-
-    if (( missing_count > 0 )); then
-        printf "\n${YELLOW}${BOLD}WARNING — %d monitored file(s) missing:${RESET}\n" "${missing_count}"
-        for filepath in "${missing_files[@]}"; do
-            printf "  - %s\n" "${filepath}"
-        done
-        printf "\nIf deletion was intentional, remove them from monitoring:\n"
-        printf "  bash %s --remove <filepath>\n\n" "$0"
-        log "WARN" "Integrity check found ${missing_count} missing file(s)."
-        exit 1
-    fi
-
-    if (( untracked_count > 0 )); then
-        printf "\n${YELLOW}${BOLD}WARNING — %d configured file(s) are not in the baseline:${RESET}\n" "${untracked_count}"
-        for filepath in "${untracked_files[@]}"; do
-            printf "  - %s\n" "${filepath}"
-        done
-        printf "\nRun --init --config <file> or --add <filepath> to start tracking them.\n\n"
-        log "WARN" "Integrity check found ${untracked_count} untracked configured file(s)."
-        exit 1
-    fi
-
-    printf "\n${GREEN}${BOLD}All %d file(s) verified. Integrity intact.${RESET}\n\n" "${ok_count}"
-    log "INFO" "Integrity check passed. ${ok_count}/${total} files verified."
-}
+trap on_exit EXIT
 
 usage() {
-    cat <<EOF
-Usage: $(basename "$0") [--config FILE] [COMMAND]
+    local line
+    while IFS= read -r line; do printf '%s\n' "$line"; done <<'HELP'
+Usage: prompt-shielder.sh [COMMAND]
 
 Commands:
-  verify                    Verify files against the stored baseline
-  (none)                    Same as verify
-  --init                    Create a baseline from the config watchlist
-  --update <filepath>       Refresh one baseline entry after an intentional edit
-  --add <filepath>          Add a file to monitoring
-  --remove <filepath>       Remove a file from monitoring
-  --list                    List monitored files and their current status
-  --help                    Show this help message
+  --init --config FILE       Approve all listed files; replace the baseline atomically
+  verify [--config FILE]     Compare baseline files plus any config entries (default)
+  --list [--config FILE]     List the same checked set and its status
+  --add FILE                 Approve a new file; already tracked is a no-op
+  --update FILE              Re-approve one tracked file after reviewing its change
+  --remove FILE              Remove one tracked file
+  --help                     Show this help
 
-Configuration file format:
-  {
-    "monitored_files": [
-      "CLAUDE.md",
-      ".env",
-      "config.yaml"
-    ]
-  }
+Config format: {"monitored_files": ["rules.md", "config/settings.json"]}
+Entries must be non-blank strings naming readable regular files for init.
+Config paths resolve against the root; a leading ~/ expands to HOME.
+Command-line paths resolve against the current directory.
 
 Environment:
-  PROMPT_SHIELDER_ROOT      Project root to monitor (default: current directory)
-  INTEGRITY_ROOT            Alias for PROMPT_SHIELDER_ROOT
+  PROMPT_SHIELDER_ROOT       Project root (default: current directory)
+  INTEGRITY_ROOT             Alias, used when PROMPT_SHIELDER_ROOT is unset or empty
+  PROMPT_SHIELDER_STATE_DIR  State and logs (default: <root>/.prompt-shielder)
 
-Examples:
-  bash prompt-shielder.sh --config .prompt-shielder.example.json --init
-  bash prompt-shielder.sh
-  bash prompt-shielder.sh verify --config .prompt-shielder.example.json
-  bash prompt-shielder.sh --add ./CLAUDE.md
-  bash prompt-shielder.sh --update ./CLAUDE.md
-  bash prompt-shielder.sh --remove ./CLAUDE.md
-  bash prompt-shielder.sh --list
+Exit codes:
+  0  Every selected file matched, with at least one checked; or command succeeded
+  1  A file changed, is missing, or is configured but untracked
+  2  No baseline exists (verify, --list, --update, --remove)
+  3  Could not check: invalid arguments, tools, input, root, or failed state write
+Treat any non-zero exit as a failed check.
 
-Baseline file: ${BASELINE_FILE}
-Log file:      ${LOG_FILE}
-EOF
+Example (rules.md exists and was reviewed):
+  printf '%s\n' '{"monitored_files":["rules.md"]}' > watch.json
+  /path/to/prompt-shielder.sh --init --config watch.json
+  /path/to/prompt-shielder.sh verify --config watch.json
+  /path/to/prompt-shielder.sh --list
+HELP
 }
 
 COMMAND="verify"
 COMMAND_ARG=""
-
+CONFIG_FILE=""
+COMMAND_SEEN=false
 while (( $# > 0 )); do
     case "$1" in
         --config)
+            [[ -z "$CONFIG_FILE" ]] || die "--config specified more than once"
             shift
             [[ -n "${1:-}" ]] || die "--config requires a file path"
-            CONFIG_FILE="$(resolve_cli_path "$1")"
+            CONFIG_FILE="$1"
             ;;
-        --init|--list|--help)
+        verify|--init|--list|--help|--add|--update|--remove)
+            [[ "$COMMAND_SEEN" == false ]] || die "Specify only one command"
+            COMMAND_SEEN=true
             COMMAND="$1"
+            case "$COMMAND" in
+                --add|--update|--remove)
+                    shift
+                    [[ -n "${1:-}" ]] || die "$COMMAND requires a file path"
+                    COMMAND_ARG="$1"
+                    ;;
+            esac
             ;;
-        --update|--add|--remove)
-            COMMAND="$1"
-            shift
-            [[ -n "${1:-}" ]] || die "${COMMAND} requires a filepath argument"
-            COMMAND_ARG="$1"
-            ;;
-        verify)
-            COMMAND="verify"
-            ;;
-        --*)
-            die "Unknown option: $1. Run --help for usage."
-            ;;
-        *)
-            die "Unexpected argument: $1. Run --help for usage."
-            ;;
+        *) die "Unexpected argument: $1. Run --help for usage." ;;
     esac
     shift
 done
+if [[ -n "$CONFIG_FILE" ]]; then
+    case "$COMMAND" in
+        --init|verify|--list) ;;
+        *) die "--config applies only to --init, verify and --list" ;;
+    esac
+fi
+if [[ "$COMMAND" == --help ]]; then usage; finish 0; fi
+[[ "$COMMAND" != --init || -n "$CONFIG_FILE" ]] || die "--init requires --config FILE"
 
-case "${COMMAND}" in
-    --init)   cmd_init ;;
-    --update) cmd_update "${COMMAND_ARG}" ;;
-    --add)    cmd_add "${COMMAND_ARG}" ;;
-    --remove) cmd_remove "${COMMAND_ARG}" ;;
-    --list)   cmd_list ;;
-    --help)   usage ;;
-    verify)   cmd_verify ;;
-    *)        die "Unknown command: ${COMMAND}" ;;
+if command -v jq >/dev/null 2>&1; then
+    JSON_BACKEND=jq
+elif command -v python3 >/dev/null 2>&1; then
+    JSON_BACKEND=python3
+else
+    die "JSON operations require jq or python3"
+fi
+if command -v shasum >/dev/null 2>&1; then
+    HASH_TOOL=shasum
+elif command -v sha256sum >/dev/null 2>&1; then
+    HASH_TOOL=sha256sum
+else
+    die "Missing SHA256 tool (need shasum or sha256sum)"
+fi
+RAW_ROOT="${PROMPT_SHIELDER_ROOT:-${INTEGRITY_ROOT:-$PWD}}"
+ROOT="$(cd "$RAW_ROOT" 2>/dev/null && pwd -P)" || die "Cannot resolve project root: $RAW_ROOT"
+STATE_DIR="${PROMPT_SHIELDER_STATE_DIR:-$ROOT/.prompt-shielder}"
+BASELINE_FILE="$STATE_DIR/baseline.json"
+LOG_DIR="$STATE_DIR/logs"
+LOG_FILE="$LOG_DIR/check-$(date +%Y-%m-%d).log"
+GREEN=""; RED=""; RESET=""
+if [[ -t 1 ]]; then GREEN=$'\033[0;32m'; RED=$'\033[0;31m'; RESET=$'\033[0m'; fi
+
+log() {
+    if ! (mkdir -p "$LOG_DIR" && printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$*" >>"$LOG_FILE") 2>/dev/null; then
+        printf 'WARN: cannot write log: %s\n' "$LOG_FILE" >&2
+    fi
+}
+
+# All lists use one line per path; reject line breaks rather than split a name.
+resolve_path() {
+    local input="$1" base="$2" parent name ancestor normalized
+    case "$input" in *$'\n'*|*$'\r'*) return 3 ;; esac
+    case "$input" in /*) ;; *) input="$base/$input" ;; esac
+    parent="$(dirname "$input")" || return 3
+    name="$(basename "$input")" || return 3
+    if normalized="$(cd "$parent" 2>/dev/null && pwd)"; then
+        parent="$normalized"
+    else
+        ancestor="$parent"
+        while [[ ! -e "$ancestor" && ! -L "$ancestor" ]]; do
+            ancestor="$(dirname "$ancestor")" || return 3
+        done
+        [[ -d "$ancestor" && -x "$ancestor" ]] || return 3
+    fi
+    printf '%s/%s\n' "${parent%/}" "$name"
+}
+
+parse_config_files() {
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq -ers 'if length == 1 and (.[0] | type == "object") then .[0] else error("expected one object") end
+          | .monitored_files
+          | if type == "array" and length > 0 then . else error("expected non-empty monitored_files") end
+          | if all(.[]; type == "string" and
+              (explode | any(. != 32 and . != 9 and . != 13 and . != 10)) and
+              (explode | any(. == 0 or . == 10 or . == 13) | not))
+            then .[] else error("expected non-blank path strings without line breaks") end' "$CONFIG_FILE"
+    else
+        python3 -I - "$CONFIG_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8-sig") as f:
+    d = json.load(f)
+a = d.get("monitored_files") if isinstance(d, dict) else None
+if not isinstance(a, list) or not a or not all(
+        isinstance(p, str) and p.strip(" \t\r\n") and not any(c in p for c in "\r\n\0") for p in a):
+    raise ValueError("expected non-empty monitored_files of non-blank path strings without line breaks")
+print("\n".join(a))
+PY
+    fi
+}
+validate_baseline() {
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq -es 'length == 1 and (.[0] | type == "object" and (.files | type == "object")
+          and ((has("root") | not) or (.root | type == "string"))
+          and (.files | to_entries | all(.[];
+            (.key | startswith("/") and
+              (explode | any(. == 0 or . == 10 or . == 13) | not)) and
+            (.value | type == "object" and (.hash | type == "string")))))' "$BASELINE_FILE" >/dev/null
+    else
+        python3 -I - "$BASELINE_FILE" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8-sig") as f:
+    d = json.load(f)
+if not (isinstance(d, dict) and isinstance(d.get("files"), dict)
+        and ("root" not in d or isinstance(d["root"], str))
+        and all(isinstance(k, str) and k.startswith("/") and not any(c in k for c in "\r\n\0")
+                and isinstance(v, dict) and isinstance(v.get("hash"), str)
+                for k, v in d["files"].items())):
+    raise ValueError("invalid baseline shape or hash entry")
+PY
+    fi
+}
+get_baseline_root() {
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq -r 'if has("root") then "root:" + .root else "legacy" end' "$BASELINE_FILE"
+    else
+        python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8-sig")); print("root:"+d["root"] if "root" in d else "legacy")' "$BASELINE_FILE"
+    fi
+}
+get_baseline_hash() {
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq -r --arg fp "$1" '.files[$fp].hash // ""' "$BASELINE_FILE"
+    else
+        python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8-sig"))["files"].get(sys.argv[2], {}).get("hash", ""))' "$BASELINE_FILE" "$1"
+    fi
+}
+list_baseline_files() {
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq -r '.files | keys[]' "$BASELINE_FILE"
+    else
+        python3 -I -c 'import json,sys; print("\n".join(sorted(json.load(open(sys.argv[1], encoding="utf-8-sig"))["files"])))' "$BASELINE_FILE"
+    fi
+}
+
+compute_hash() {
+    local file="$1" result
+    [[ -f "$file" && -r "$file" ]] || return 3
+    if [[ "$HASH_TOOL" == shasum ]]; then
+        result="$(shasum -a 256 <"$file")" || return 3
+    else
+        result="$(sha256sum <"$file")" || return 3
+    fi
+    result="${result%% *}"
+    [[ ${#result} == 64 && "$result" != *[!a-fA-F0-9]* ]] || return 3
+    printf '%s\n' "$result"
+}
+new_baseline() {
+    local now="$1"
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq -n --arg root "$ROOT" --arg ts "$now" '{root: $root, created: $ts, updated: $ts, files: {}}'
+    else
+        python3 -I -c 'import json,sys; print(json.dumps(dict(root=sys.argv[1], created=sys.argv[2], updated=sys.argv[2], files={} ), indent=2))' "$ROOT" "$now"
+    fi
+}
+write_entry() {
+    local action="$1" file="$2" hash="$3" size="$4" now="$5"
+    if [[ "$JSON_BACKEND" == jq ]]; then
+        jq --arg action "$action" --arg fp "$file" --arg h "$hash" --argjson sz "$size" --arg ts "$now" \
+            'if $action == "remove" then del(.files[$fp])
+             else .files[$fp] = {hash: $h, size: $sz, recorded: $ts} end | .updated = $ts' "$TEMP_FILE"
+    else
+        python3 -I - "$TEMP_FILE" "$action" "$file" "$hash" "$size" "$now" <<'PY'
+import json, sys
+path, action, file, sha, size, now = sys.argv[1:]
+with open(path, encoding="utf-8-sig") as f:
+    d = json.load(f)
+if action == "remove":
+    del d["files"][file]
+else:
+    d["files"][file] = dict(hash=sha, size=int(size), recorded=now)
+d["updated"] = now
+print(json.dumps(d, indent=2))
+PY
+    fi
+}
+
+CONFIG_FILES=""
+if [[ -n "$CONFIG_FILE" ]]; then
+    RAW_FILES="$(parse_config_files 2>/dev/null)" || die "Cannot read config or invalid monitored_files: $CONFIG_FILE"
+    while IFS= read -r raw; do
+        case "$raw" in \~/*) raw="$HOME/${raw#\~/}" ;; esac
+        file="$(resolve_path "$raw" "$ROOT")" || die "Cannot resolve config entry: $raw"
+        CONFIG_FILES="${CONFIG_FILES}${file}"$'\n'
+    done <<<"$RAW_FILES"
+fi
+
+HAS_BASELINE=false
+if [[ -e "$BASELINE_FILE" || -L "$BASELINE_FILE" ]]; then
+    HAS_BASELINE=true
+    # Init deliberately replaces even an invalid old baseline after all inputs succeed.
+    if [[ "$COMMAND" != --init ]]; then
+        validate_baseline 2>/dev/null || die "Cannot read baseline or invalid baseline shape: $BASELINE_FILE"
+        BASELINE_ROOT="$(get_baseline_root 2>/dev/null)" || die "Cannot read baseline root"
+        if [[ "$BASELINE_ROOT" == legacy ]]; then
+            printf 'WARN: baseline has no root (made by an older version); run --init --config FILE once to record it.\n' >&2
+        else
+            BASELINE_ROOT="${BASELINE_ROOT#root:}"
+            [[ "$BASELINE_ROOT" == "$ROOT" ]] || die "baseline belongs to $BASELINE_ROOT"
+        fi
+    fi
+elif [[ "$COMMAND" != --init && "$COMMAND" != --add ]]; then
+    printf 'No baseline found. Run --init --config FILE.\n' >&2
+    finish 2
+fi
+
+case "$COMMAND" in
+    verify|--list)
+        FILES="$(list_baseline_files 2>/dev/null)" || die "Cannot list baseline files"
+        FILES="$(printf '%s\n%s\n' "$FILES" "$CONFIG_FILES" | awk 'length($0) > 0 && !seen[$0]++')" || die "Cannot build checked set"
+        [[ -n "$FILES" ]] || die "No files selected for checking"
+        total=0
+        findings=0
+        changed=0; missing=0; untracked=0
+        while IFS= read -r file; do
+            expected="$(get_baseline_hash "$file" 2>/dev/null)" || die "Cannot read baseline hash: $file"
+            resolve_path "$file" "$ROOT" >/dev/null || die "cannot check watched path: $file"
+            if [[ -e "$file" && ! -f "$file" ]]; then die "Not a regular file: $file"; fi
+            current=""
+            if [[ -f "$file" ]]; then
+                current="$(compute_hash "$file" 2>/dev/null)" || die "Cannot read or hash watched file: $file"
+            fi
+            if [[ -z "$expected" ]]; then
+                status=UNTRACKED
+                untracked=$((untracked + 1))
+            elif [[ -z "$current" ]]; then
+                status=MISSING
+                missing=$((missing + 1))
+            elif [[ "$current" != "$expected" ]]; then
+                changed=$((changed + 1))
+                if [[ "$COMMAND" == --list ]]; then status=MODIFIED; else status=MISMATCH; fi
+            else
+                status=OK
+            fi
+            total=$((total + 1))
+            if [[ "$status" == OK ]]; then
+                printf '%s%s%s %s\n' "$GREEN" "$status" "$RESET" "$file"
+            else
+                findings=$((findings + 1))
+                printf '%s%s%s %s\n' "$RED" "$status" "$RESET" "$file"
+            fi
+        done <<<"$FILES"
+        log "Checked $total file(s); $findings finding(s)."
+        if (( findings > 0 )); then
+            if (( changed > 0 )); then
+                cat <<'ACTIONS'
+
+Changed files:
+  1. See what changed: compare with your last known-good copy (for example: git diff -- <file>).
+  2. If you made or approved the change: run --update <file>.
+  3. If you didn't: treat it as a security incident. Restore the file from a known-good copy
+     and review the prompts, inputs and tool output that could have led to the edit.
+ACTIONS
+            fi
+            if (( missing > 0 )); then
+                printf '\nMissing files: restore them from a known-good copy, or, if you removed one on purpose, run --remove <file>.\n'
+            fi
+            if (( untracked > 0 )); then
+                printf '\nConfigured but not approved: review each file, then run --add <file>.\n'
+            fi
+            finish 1
+        fi
+        printf '%sAll %s file(s) match the approved baseline.%s\n' "$GREEN" "$total" "$RESET"
+        finish 0
+        ;;
+    --init)
+        FILES="$(printf '%s' "$CONFIG_FILES" | awk 'length($0) > 0 && !seen[$0]++')" || die "Cannot build init file list"
+        ;;
+    --add|--update|--remove)
+        file="$(resolve_path "$COMMAND_ARG" "$(pwd -P)")" || die "Cannot resolve path: $COMMAND_ARG"
+        expected=""
+        if [[ "$HAS_BASELINE" == true ]]; then
+            expected="$(get_baseline_hash "$file" 2>/dev/null)" || die "Cannot read baseline hash: $file"
+        fi
+        case "$COMMAND" in
+            --add)
+                if [[ -n "$expected" ]]; then printf 'File already tracked: %s\n' "$file"; finish 0; fi
+                ;;
+            --update) [[ -n "$expected" ]] || die "$file: not tracked; use --add" ;;
+            --remove) [[ -n "$expected" ]] || die "$file: not tracked; nothing removed" ;;
+        esac
+        FILES="$file"
+        ;;
 esac
+
+[[ ! -d "$BASELINE_FILE" ]] || die "Cannot replace baseline directory: $BASELINE_FILE"
+mkdir -p "$STATE_DIR" 2>/dev/null || die "Cannot create state folder: $STATE_DIR"
+TEMP_FILE="$(mktemp "$STATE_DIR/.baseline.XXXXXX" 2>/dev/null)" || die "Cannot create baseline temp file"
+NOW="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+if [[ "$COMMAND" == --init || "$HAS_BASELINE" == false ]]; then
+    new_baseline "$NOW" >"$TEMP_FILE" || die "Cannot write new baseline"
+else
+    cat "$BASELINE_FILE" >"$TEMP_FILE" || die "Cannot copy baseline"
+fi
+count=0
+while IFS= read -r file; do
+    [[ -n "$file" ]] || continue
+    hash=""
+    size=0
+    action="set"
+    if [[ "$COMMAND" == --remove ]]; then
+        action=remove
+    else
+        hash="$(compute_hash "$file" 2>/dev/null)" || die "Not an existing readable regular file, or cannot hash: $file"
+        size="$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null)" || die "Cannot read file size: $file"
+    fi
+    NEXT_FILE="$(mktemp "$STATE_DIR/.baseline.XXXXXX" 2>/dev/null)" || die "Cannot create baseline temp file"
+    write_entry "$action" "$file" "$hash" "$size" "$NOW" >"$NEXT_FILE" || die "Cannot write baseline entry: $file"
+    mv -f "$NEXT_FILE" "$TEMP_FILE" 2>/dev/null || die "Cannot stage baseline entry: $file"
+    NEXT_FILE=""
+    count=$((count + 1))
+done <<<"$FILES"
+(( count > 0 )) || die "No files selected for baseline"
+mv -f "$TEMP_FILE" "$BASELINE_FILE" 2>/dev/null || die "Cannot replace baseline: $BASELINE_FILE"
+TEMP_FILE=""
+case "$COMMAND" in
+    --init) message="Baseline initialized: $count file(s)." ;;
+    --add) message="Added to monitoring: $FILES" ;;
+    --update) message="Baseline updated: $FILES" ;;
+    --remove) message="Removed from monitoring: $FILES" ;;
+esac
+trap '' PIPE
+printf '%s\n' "$message" 2>/dev/null || :
+log "$message" || :
+finish 0
